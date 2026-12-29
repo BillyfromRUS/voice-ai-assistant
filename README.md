@@ -32,4 +32,5 @@
 * **PyAutoGUI, Keyboard, PyGetWindow** — автоматизация управления мышью, клавиатурой и окнами Windows.
 
 Проект распространяется как открытое программное обеспечение (Open Source) «как есть» (as-is) в ознакомительных и личных целях.
-[![Поддержать на Boosty](https://shields.io/1.badge/Поддержать_на-Boosty-F15F2C?style=for-the-badge&logo=boosty&logoColor=white)](https://boosty.to/billyfroomrus)
+
+[![Поддержать на Boosty](https://img.shields.io/badge/Поддержать_на-Boosty-F15F2C?style=for-the-badge&logo=boosty&logoColor=white)](https://boosty.to/billyfroomrus)
