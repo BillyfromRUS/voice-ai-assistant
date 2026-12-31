@@ -6,6 +6,16 @@ from tkinter import filedialog, messagebox, ttk
 import winreg
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+import json
+import os
+import subprocess
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+import winreg
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+MEMORY_PATH = os.path.join(BASE_DIR, "memory.json")
 
 DEFAULT_CONFIG = {
     "voice": "xenia",
@@ -71,11 +81,26 @@ def save_config_to_disk(cfg):
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=4)
 
+def load_memory_list() -> list[str]:
+    if os.path.exists(MEMORY_PATH):
+        try:
+            with open(MEMORY_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    return [str(x).strip() for x in data if str(x).strip()]
+        except Exception:
+            pass
+    return []
+
+def save_memory_list(notes: list[str]) -> None:
+    with open(MEMORY_PATH, "w", encoding="utf-8") as f:
+        json.dump(notes, f, ensure_ascii=False, indent=2)
+
 class SettingsApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Настройки голосового ИИ-ассистента")
-        self.geometry("670x740")
+        self.geometry("690x740")
         self.resizable(False, False)
 
         self.dark = is_windows_dark_theme()
@@ -252,7 +277,7 @@ class SettingsApp(tk.Tk):
         self.tree.heading("alias", text="Голосовое название")
         self.tree.heading("path", text="Путь к программе (.exe)")
         self.tree.column("alias", width=165)
-        self.tree.column("path", width=440)
+        self.tree.column("path", width=460)
         self.tree.pack(side="left", fill="both", expand=True)
 
         scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.tree.yview)
@@ -280,8 +305,10 @@ class SettingsApp(tk.Tk):
 
         btn_frame = ttk.Frame(self)
         btn_frame.pack(fill="x", pady=(8, 0))
-        self.make_button(btn_frame, "Сохранить настройки", self.save_only, padx=14).pack(side="left")
-        self.make_button(btn_frame, "Сохранить и запустить ассистента", self.save_and_run, primary=True, padx=14).pack(side="right")
+        self.make_button(btn_frame, "Сохранить", self.save_only, padx=11).pack(side="left")
+        self.make_button(btn_frame, "Память / Пожелания", self.open_memory_editor, padx=11).pack(side="left", padx=(6, 0))
+        self.make_button(btn_frame, "Лог Ollama", self.open_ollama_log, padx=11).pack(side="left", padx=(6, 0))
+        self.make_button(btn_frame, "Сохранить и запустить", self.save_and_run, primary=True, padx=12).pack(side="right")
 
     def toggle_mode_fields(self):
         selected_label = self.mode_var.get()
@@ -321,6 +348,84 @@ class SettingsApp(tk.Tk):
         for item in self.tree.selection():
             self.tree.delete(item)
 
+    def open_memory_editor(self):
+        win = tk.Toplevel(self)
+        win.title("Постоянная память и пожелания (обновляется на лету)")
+        win.geometry("600x430")
+        win.configure(bg=self.bg, padx=16, pady=14)
+        win.transient(self)
+        win.grab_set()
+
+        tk.Label(
+            win,
+            text="Каждая строка — отдельное правило или пожелание для Новы.\nИзменения применяются сразу без перезапуска ассистента:",
+            bg=self.bg,
+            fg=self.fg,
+            justify="left",
+            font=("Segoe UI", 10),
+        ).pack(anchor="w", pady=(0, 8))
+
+        text_box = tk.Text(
+            win,
+            bg=self.entry_bg,
+            fg=self.fg,
+            insertbackground=self.fg,
+            relief="solid",
+            bd=1,
+            font=("Segoe UI", 10),
+            wrap="word",
+            height=14,
+        )
+        text_box.pack(fill="both", expand=True, pady=(0, 10))
+
+        existing_notes = load_memory_list()
+        if existing_notes:
+            text_box.insert("1.0", "\n".join(existing_notes))
+
+        def save_and_close():
+            raw_lines = text_box.get("1.0", tk.END).splitlines()
+            cleaned = [line.strip() for line in raw_lines if line.strip()]
+            save_memory_list(cleaned)
+            messagebox.showinfo(
+                "Сохранено",
+                "Пожелания сохранены! Нова автоматически учтёт их в следующем ответе (перезапуск не требуется).",
+                parent=win,
+            )
+            win.destroy()
+
+        bottom = tk.Frame(win, bg=self.bg)
+        bottom.pack(fill="x")
+        self.make_button(bottom, "Отмена", win.destroy, padx=12).pack(side="left")
+        self.make_button(bottom, "Сохранить в память", save_and_close, primary=True, padx=14).pack(side="right")
+
+    def open_ollama_log(self):
+        local_log = os.path.join(BASE_DIR, "ollama.log")
+        system_log = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Ollama", "server.log")
+
+        log_path = local_log if os.path.exists(local_log) else system_log
+
+        if not os.path.exists(log_path):
+            messagebox.showinfo(
+                "Лог не найден",
+                "Файл лога Ollama пока не создан. Сначала запустите ассистента.",
+            )
+            return
+
+        ps_command = f"Get-Content -Path '{log_path}' -Wait -Tail 35"
+        subprocess.Popen(
+            [
+                "cmd",
+                "/c",
+                "start",
+                "Лог Ollama (в реальном времени)",
+                "powershell",
+                "-NoExit",
+                "-Command",
+                ps_command,
+            ],
+            shell=False,
+        )
+
     def collect_config(self):
         voice_code = next((code for lbl, code in VOICES if lbl == self.voice_var.get()), "xenia")
         mode_code = next((code for lbl, code in MODES if lbl == self.mode_var.get()), "hybrid")
@@ -348,7 +453,7 @@ class SettingsApp(tk.Tk):
 
     def save_and_run(self):
         save_config_to_disk(self.collect_config())
-        bat_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "start_agent.bat")
+        bat_path = os.path.join(BASE_DIR, "start_agent.bat")
         if os.path.exists(bat_path):
             subprocess.Popen(f'start "" "{bat_path}"', shell=True)
         self.destroy()

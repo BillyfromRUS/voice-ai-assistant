@@ -1,3 +1,4 @@
+from collections import deque
 import difflib
 import json
 import os
@@ -5,8 +6,10 @@ import re
 import subprocess
 import time
 import urllib.parse
+import urllib.request
 import warnings
 import webbrowser
+from ddgs import DDGS
 import easyocr
 import keyboard
 import numpy as np
@@ -24,6 +27,7 @@ pyautogui.FAILSAFE = True
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+MEMORY_PATH = os.path.join(BASE_DIR, "memory.json")
 
 def load_agent_config():
     defaults = {
@@ -44,6 +48,21 @@ def load_agent_config():
             print(f"Ошибка чтения config.json: {e}")
     return defaults
 
+def load_memory() -> list[str]:
+    if os.path.exists(MEMORY_PATH):
+        try:
+            with open(MEMORY_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    return [str(x).strip() for x in data if str(x).strip()]
+        except Exception:
+            pass
+    return []
+
+def save_memory(notes: list[str]) -> None:
+    with open(MEMORY_PATH, "w", encoding="utf-8") as f:
+        json.dump(notes, f, ensure_ascii=False, indent=2)
+
 CFG = load_agent_config()
 VOICE_SPEAKER = CFG["voice"]
 SPEECH_SPEED = float(CFG["speed"])
@@ -55,7 +74,15 @@ MODEL_NAME = CFG["model"]
 CUSTOM_APPS = {k.lower().strip(): v for k, v in CFG.get("custom_apps", {}).items() if v}
 SAMPLE_RATE = 16000
 
-print(f"Режим: {ACTIVATION_MODE} | Имя: {WAKE_WORD} | Клавиша: {PUSH_TO_TALK_KEY} | Голос: {VOICE_SPEAKER} ({SPEECH_SPEED}x)")
+try:
+    default_mic = sd.query_devices(kind="input")["name"]
+except Exception:
+    default_mic = "Неизвестный микрофон"
+
+print(
+    f"Режим: {ACTIVATION_MODE} | Имя: {WAKE_WORD} | Клавиша: {PUSH_TO_TALK_KEY} | Голос: {VOICE_SPEAKER} ({SPEECH_SPEED}x)"
+)
+print(f"Активный микрофон: {default_mic}")
 print("1/4 Загружаю распознавание речи (Whisper)...")
 stt_model = WhisperModel("small", device="cpu", compute_type="int8")
 
@@ -92,7 +119,7 @@ def split_text_chunks(text: str, max_len: int = 350) -> list[str]:
         chunks.append(current)
     return chunks
 
-def speak(text: str) -> bool:
+def speak(text: str, listen_after: bool = True) -> bool:
     clean_text = re.sub(r"[*#`•]", "", text).strip()
     if not clean_text:
         return False
@@ -114,7 +141,8 @@ def speak(text: str) -> bool:
         except Exception as e:
             print(f"[Ошибка озвучки фрагмента]: {e}")
 
-    return clean_text.endswith("?")
+    time.sleep(0.4)
+    return listen_after and (ACTIVATION_MODE in ("wake_word", "hybrid", "continuous"))
 
 def is_ptt_pressed() -> bool:
     if PUSH_TO_TALK_KEY in ("alt gr", "right alt"):
@@ -140,12 +168,11 @@ def record_push_to_talk() -> np.ndarray:
     return np.concatenate(chunks, axis=0).flatten()
 
 def record_voice_activated(
-    threshold: float = 0.008,
-    silence_duration: float = 1.1,
+    threshold: float = 0.004,
+    silence_duration: float = 1.2,
     wait_timeout: float | None = None,
 ) -> tuple[np.ndarray, bool]:
-    """Слушает микрофон. В гибридном режиме также мгновенно перехватывает удержание клавиши.
-    Возвращает (аудио, была_ли_нажата_клавиша)."""
+    """Слушает микрофон с пред-буфером (не обрезает начало фразы)."""
     if wait_timeout is not None:
         print(f"\n[Жду вашего ответа ({int(wait_timeout)} сек)...]")
     elif ACTIVATION_MODE == "hybrid":
@@ -156,6 +183,7 @@ def record_voice_activated(
         print("\n[Слушаю микрофон... (Esc — выход)]")
 
     chunk_samples = int(SAMPLE_RATE * 0.1)
+    pre_buffer = deque(maxlen=6)
     chunks = []
     speaking = False
     silent_chunks = 0
@@ -167,7 +195,6 @@ def record_voice_activated(
             if keyboard.is_pressed("esc"):
                 raise SystemExit("Выход по нажатию Esc")
 
-            # В гибридном режиме: если пользователь зажал клавишу, записываем строго пока она зажата
             if ACTIVATION_MODE == "hybrid" and is_ptt_pressed():
                 print("Слушаю (по клавише)...")
                 key_chunks = []
@@ -179,7 +206,7 @@ def record_voice_activated(
                 return np.concatenate(key_chunks, axis=0).flatten(), True
 
             if not speaking and wait_timeout is not None and (time.time() - start_time) > wait_timeout:
-                print("[Время ожидания ответа вышло]")
+                print("[Окно диалога закрыто, жду позывной]")
                 return np.array([], dtype=np.float32), False
 
             data, _ = stream.read(chunk_samples)
@@ -189,6 +216,7 @@ def record_voice_activated(
                 if not speaking:
                     speaking = True
                     print("Слышу речь...")
+                    chunks.extend(pre_buffer)
                 silent_chunks = 0
                 chunks.append(data.copy())
             elif speaking:
@@ -196,12 +224,132 @@ def record_voice_activated(
                 silent_chunks += 1
                 if silent_chunks >= max_silent_chunks:
                     break
+            else:
+                pre_buffer.append(data.copy())
 
     if not chunks:
         return np.array([], dtype=np.float32), False
     return np.concatenate(chunks, axis=0).flatten(), False
 
-# --- Инструменты управления компьютером и экраном ---
+# --- Инструменты управления компьютером, памятью и интернетом ---
+
+def remember_fact(fact: str) -> str:
+    """Сохраняет пожелание, правило или факт о пользователе в постоянную память на будущее."""
+    notes = load_memory()
+    clean_fact = fact.strip()
+    if clean_fact and clean_fact not in notes:
+        notes.append(clean_fact)
+        save_memory(notes)
+    return f"Запомнила в постоянную память: {clean_fact}"
+
+def forget_fact(keyword: str) -> str:
+    """Удаляет из постоянной памяти запись, содержащую указанное ключевое слово."""
+    notes = load_memory()
+    new_notes = [n for n in notes if keyword.lower() not in n.lower()]
+    if len(new_notes) == len(notes):
+        return f"Запись со словом «{keyword}» в памяти не найдена."
+    save_memory(new_notes)
+    return f"Удалила записи со словом «{keyword}»."
+
+def web_search(query: str) -> str:
+    """Ищет актуальную информацию, новости, курсы валют, факты и ответы на вопросы в интернете."""
+    try:
+        with DDGS() as ddgs:
+            results = list(ddgs.text(query, region="ru-ru", max_results=3))
+        if not results:
+            return "По этому запросу в интернете ничего не найдено."
+        snippets = [f"{r['title']}: {r['body']}" for r in results]
+        return "\n".join(snippets)
+    except Exception as e:
+        return f"Ошибка поиска в интернете: {e}"
+
+def media_control(action: str, steps: int = 5) -> str:
+    """Управляет громкостью звука и воспроизведением медиа на компьютере.
+    action: 'volume_up' (погромче), 'volume_down' (потише), 'mute' (выключить или включить звук),
+    'play_pause' (пауза или продолжить), 'next' (следующий трек), 'prev' (предыдущий трек).
+    steps: количество шагов изменения громкости (по умолчанию 5, это примерно 10 процентов)."""
+    act = action.lower().strip()
+    count = max(1, min(int(steps), 25))
+    if act == "volume_up":
+        for _ in range(count):
+            pyautogui.press("volumeup")
+        return f"Увеличил громкость на {count * 2} процентов"
+    elif act == "volume_down":
+        for _ in range(count):
+            pyautogui.press("volumedown")
+        return f"Уменьшил громкость на {count * 2} процентов"
+    elif act == "mute":
+        pyautogui.press("volumemute")
+        return "Переключил беззвучный режим"
+    elif act == "play_pause":
+        pyautogui.press("playpause")
+        return "Нажал паузу или воспроизведение"
+    elif act == "next":
+        pyautogui.press("nexttrack")
+        return "Переключил на следующий трек"
+    elif act == "prev":
+        pyautogui.press("prevtrack")
+        return "Переключил на предыдущий трек"
+    return "Неизвестная медиа-команда"
+
+def get_current_location() -> str:
+    """Определяет текущий город и регион пользователя по IP-адресу."""
+    try:
+        url = "http://ip-api." + "com" + "/json/?lang=ru"
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return f"Вы находитесь в городе {data.get('city', 'неизвестно')}, регион: {data.get('regionName', '')}."
+    except Exception as e:
+        return f"Не удалось определить местоположение: {e}"
+
+def get_weather(city: str = "", days: int = 1) -> str:
+    """Возвращает текущую погоду и прогноз на несколько дней (от 1 до 16) в указанном городе.
+    Для погоды на сегодня передавай days=1, на неделю — days=7, на две недели или месяц — days=14."""
+    target_city = city.strip()
+    if not target_city:
+        return "Ошибка: не указан город. Сначала вызови get_current_location, чтобы узнать город пользователя."
+    try:
+        geo_query = urllib.parse.urlencode({"name": target_city, "count": 1, "language": "ru", "format": "json"})
+        geo_url = "https://geocoding-api." + "open-meteo.com" + "/v1/search?" + geo_query
+        with urllib.request.urlopen(geo_url, timeout=6) as resp:
+            geo_data = json.loads(resp.read().decode("utf-8"))
+
+        results = geo_data.get("results")
+        if not results:
+            return f"Город {target_city} не найден."
+
+        lat = results[0]["latitude"]
+        lon = results[0]["longitude"]
+        found_name = results[0].get("name", target_city)
+
+        req_days = min(max(1, int(days)), 16)
+        w_query = urllib.parse.urlencode({
+            "latitude": lat,
+            "longitude": lon,
+            "current_weather": "true",
+            "daily": "temperature_2m_max,temperature_2m_min",
+            "timezone": "auto",
+            "forecast_days": req_days,
+        })
+        w_url = "https://api." + "open-meteo.com" + "/v1/forecast?" + w_query
+        with urllib.request.urlopen(w_url, timeout=6) as resp:
+            w_data = json.loads(resp.read().decode("utf-8"))
+
+        cw = w_data["current_weather"]
+        temp = cw["temperature"]
+        wind = cw["windspeed"]
+        sign = "плюс " if temp > 0 else ("минус " if temp < 0 else "")
+        res = f"В городе {found_name} сейчас {sign}{abs(temp)} градусов, ветер {wind} километров в час."
+
+        if req_days > 1 and "daily" in w_data:
+            daily = w_data["daily"]
+            forecast_parts = []
+            for d, t_max, t_min in zip(daily["time"], daily["temperature_2m_max"], daily["temperature_2m_min"]):
+                forecast_parts.append(f"{d}: днём {t_max}, ночью {t_min}")
+            res += f" Прогноз на {req_days} дней: " + "; ".join(forecast_parts) + "."
+        return res
+    except Exception as e:
+        return f"Не удалось получить погоду: {e}"
 
 def _ocr_fast():
     screenshot = pyautogui.screenshot()
@@ -230,7 +378,6 @@ def click_text_on_screen(target_text: str, clicks: int = 1) -> str:
     results = _ocr_fast()
 
     query = target_text.strip().lower()
-    # Берём также первые 2-3 слова на случай, если длинный заголовок на экране обрезан многоточием
     query_words = [w for w in re.findall(r"\w+", query) if len(w) >= 2]
     short_prefix = " ".join(query_words[:3])
 
@@ -304,6 +451,16 @@ def open_url(url: str) -> str:
     time.sleep(2.0)
     return f"Открыл сайт {url}"
 
+def open_windows_settings(section: str = "sound") -> str:
+    """Открывает системные параметры Windows. Доступные разделы (section):
+    'sound' (звук и микрофон), 'privacy-microphone' (доступ к микрофону),
+    'bluetooth' (устройства и блютуз), 'network' (сеть и интернет),
+    'display' (экран), 'apps' (приложения), 'windowsupdate' (обновления)."""
+    uri = f"ms-settings:{section.strip()}"
+    os.startfile(uri)
+    time.sleep(2.0)
+    return f"Открыл настройки Windows ({uri})"
+
 def open_app(app_name: str) -> str:
     """Запускает программу на Windows или открывает популярный сайт."""
     key = app_name.lower().strip()
@@ -315,8 +472,8 @@ def open_app(app_name: str) -> str:
         return f"Запустил пользовательскую программу {app_name}"
 
     web_shortcuts = {
-        "youtube": "https://www.youtube.com",
-        "ютуб": "https://www.youtube.com",
+        "youtube": "https://youtube.com",
+        "ютуб": "https://youtube.com",
         "яндекс": "https://ya.ru",
         "yandex": "https://ya.ru",
         "google": "https://google.com",
@@ -393,44 +550,104 @@ def keyboard_action(action: str, value: str, press_enter: bool = False) -> str:
     return "Неизвестное действие клавиатуры"
 
 TOOLS = [
+    remember_fact,
+    forget_fact,
+    web_search,
+    media_control,
+    get_weather,
+    get_current_location,
     search_youtube,
     read_screen_text,
     click_text_on_screen,
     focus_window,
     open_url,
     open_app,
+    open_windows_settings,
     mouse_action,
     keyboard_action,
 ]
 TOOL_MAP = {fn.__name__: fn for fn in TOOLS}
 
-custom_names = ", ".join(CUSTOM_APPS.keys()) if CUSTOM_APPS else "нет"
-SYSTEM_PROMPT = (
-    "Ты голосовой ИИ-ассистент на Windows со зрением экрана. Отвечай очень кратко (1-2 предложения), разговорным русским языком, "
-    "без нумерованных списков, звёздочек и спецсимволов (твой ответ озвучивается вслух). "
-    "ВАЖНО: Никогда не говори 'попробую', 'сейчас сделаю' или 'ищу', если ты в этом же ответе НЕ вызвала нужный инструмент! "
-    "Выполняй все шаги задачи сама до конца с помощью инструментов, не проси пользователя нажимать клавиши вручную. "
-    f"Пользовательские программы, доступные для запуска через open_app: {custom_names}. "
-    "Если пользователь просит найти И ВКЛЮЧИТЬ (запустить) видео, клип или музыку на YouTube — действуй строго по шагам: "
-    "1) вызови search_youtube(query='...'); "
-    "2) вызови read_screen_text(), чтобы увидеть названия роликов на экране; "
-    "3) вызови click_text_on_screen(target_text='...') с коротким точным фрагментом названия из прочитанного текста (например, первые 2-3 слова названия клипа, без скобок). "
-    "Если пользователь просит просто найти или показать список — достаточно шага 1 (search_youtube). "
-    "Если программа уже открыта — вызови focus_window. "
-    "В Excel клик по 'A1' или 'B1' выделяет поле адреса — после него обязательно нажми 'enter', чтобы перейти в саму ячейку. "
-    "Любую формулу в Excel всегда начинай со знака '=' и не ставь '=' в конце (например, '=2+2', а не '2+2='). "
-    "Учитывай ошибки распознавания речи: 'XL', 'аксель', 'трой XL' означают excel."
-)
+def build_system_prompt() -> str:
+    """Динамически собирает системный промпт с актуальными пожеланиями из memory.json на лету."""
+    notes = load_memory()
+    saved_notes = "\n- ".join(notes) if notes else "пока пусто"
+    custom_names = ", ".join(CUSTOM_APPS.keys()) if CUSTOM_APPS else "нет"
+    return (
+        "Ты голосовой ИИ-ассистент Нова на Windows со зрением экрана. Отвечай разговорным русским языком, "
+        "без нумерованных списков, звёздочек и спецсимволов (твой ответ озвучивается вслух). "
+        "Для обычных команд и вопросов отвечай очень кратко (1-2 предложения), но если просят рассказать сказку, историю или подробно что-то объяснить — рассказывай развёрнуто и до конца. "
+        "НИКОГДА не используй в ответах сокращения и символы вроде 'км/ч', '°C', '+', '%', 'м/с' — всегда пиши их словами полностью ('километров в час', 'градусов Цельсия', 'плюс', 'процентов'). "
+        "НИКОГДА не выдумывай отговорки про 'политические причины', 'международные нормы' или 'политику безопасности' — если какой-то инструмент не сработал, честно скажи, что сайт не ответил. "
+        "ВАЖНО: Никогда не говори 'попробую', 'сейчас сделаю' или 'ищу', если ты в этом же ответе НЕ вызвала нужный инструмент! "
+        "Выполняй все шаги задачи сама до конца с помощью инструментов, не проси пользователя нажимать клавиши вручную. "
+        f"Пользовательские программы, доступные для запуска через open_app: {custom_names}. "
+        "Если пользователь просит запомнить правило, пожелание или факт на будущее — вызови remember_fact(fact='...'). Если просит забыть — forget_fact(keyword='...'). "
+        "Для управления громкостью (погромче, потише, выключить звук) и плеером (пауза, следующий трек) вызывай media_control. "
+        "Для актуальных новостей, курсов валют, расписаний и любых вопросов из интернета вызывай web_search. "
+        "Для погоды: если город не указан — сначала вызови get_current_location(), затем get_weather(city=..., days=...). "
+        "Для погоды на сегодня передавай days=1, на неделю — days=7. Если пользователь просит погоду на месяц — вызови get_weather с days=14, озвучь тенденцию на ближайшие две недели и поясни, что точный прогноз доступен максимум на 14 дней. "
+        "Для открытия настроек Windows (звук, микрофон, блютуз, экран, сеть) всегда вызывай open_windows_settings, а не keyboard_action. "
+        "Если пользователь просит найти И ВКЛЮЧИТЬ (запустить) видео, клип или музыку на YouTube — действуй строго по шагам: "
+        "1) вызови search_youtube(query='...'); "
+        "2) вызови read_screen_text(), чтобы увидеть названия роликов на экране; "
+        "3) вызови click_text_on_screen(target_text='...') с коротким точным фрагментом названия из прочитанного текста (например, первые 2-3 слова названия клипа, без скобок). "
+        "Если пользователь просит просто найти или показать список — достаточно шага 1 (search_youtube). "
+        "Если программа уже открыта — вызови focus_window. "
+        "В Excel клик по 'A1' или 'B1' выделяет поле адреса — после него обязательно нажми 'enter', чтобы перейти в саму ячейку. "
+        "Любую формулу в Excel всегда начинай со знака '=' и не ставь '=' в конце (например, '=2+2', а не '2+2='). "
+        "Учитывай ошибки распознавания речи: 'XL', 'аксель', 'трой XL' означают excel.\n"
+        f"СОХРАНЁННЫЕ ПОЖЕЛАНИЯ И ПРАВИЛА ПОЛЬЗОВАТЕЛЯ (всегда учитывай их в ответах):\n- {saved_notes}"
+    )
 
-messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+messages = [{"role": "system", "content": build_system_prompt()}]
 
 CHAT_OPTIONS = {
     "repeat_penalty": 1.18,
-    "num_predict": 180,
+    "num_predict": 650,
 }
 
 print("4/4 Готово! Агент со зрением экрана запущен.")
-awaiting_reply = speak(GREETING_TEXT)
+awaiting_reply = speak(GREETING_TEXT, listen_after=True)
+
+NOVA_ALIASES = {
+    "нова",
+    "нового",
+    "ново",
+    "новы",
+    "нову",
+    "нове",
+    "новой",
+    "новое",
+    "новые",
+    "новай",
+    "ноба",
+    "nova",
+}
+
+def strip_wake_word(text: str) -> tuple[bool, str]:
+    words = re.findall(r"\w+", text.lower())
+    matched_word = None
+    for w in words[:3]:
+        if WAKE_WORD == "нова" and w in NOVA_ALIASES:
+            matched_word = w
+            break
+        ratio = difflib.SequenceMatcher(None, WAKE_WORD, w).ratio()
+        if WAKE_WORD in w or (len(w) >= 4 and w in WAKE_WORD) or ratio >= 0.72:
+            matched_word = w
+            break
+
+    if not matched_word:
+        return False, text
+
+    cleaned = re.sub(
+        rf"^.*?\b{re.escape(matched_word)}\b[,.\s!?]*",
+        "",
+        text,
+        count=1,
+        flags=re.IGNORECASE,
+    ).strip()
+    return True, cleaned
 
 while True:
     used_hotkey = False
@@ -446,15 +663,15 @@ while True:
     else:
         audio_data, used_hotkey = record_voice_activated()
 
-        # Отсекаем слишком короткие нажатия (< 0.6 сек) и полную тишину
     max_volume = float(np.max(np.abs(audio_data))) if len(audio_data) > 0 else 0.0
-    if len(audio_data) < SAMPLE_RATE * 0.6 or max_volume < 0.01:
+    if len(audio_data) < SAMPLE_RATE * 0.5 or max_volume < 0.005:
         awaiting_reply = False
         continue
 
     segments, _ = stt_model.transcribe(
         audio_data,
         language="ru",
+        initial_prompt=f"{WAKE_WORD.capitalize()}, кто ты, что ты умеешь, сделай погромче, какая погода на неделю, запомни.",
         vad_filter=True,
         condition_on_previous_text=False,
     )
@@ -464,34 +681,28 @@ while True:
         awaiting_reply = False
         continue
 
-    # Имя проверяем только если НЕ была нажата клавиша и НЕ ждём ответ на вопрос
     need_wake_check = (ACTIVATION_MODE in ("wake_word", "hybrid")) and not awaiting_reply and not used_hotkey
-    if need_wake_check:
-        words = re.findall(r"\w+", user_text.lower())
-        matched_word = None
-        for w in words:
-            ratio = difflib.SequenceMatcher(None, WAKE_WORD, w).ratio()
-            if WAKE_WORD in w or (len(w) >= 4 and w in WAKE_WORD) or ratio >= 0.65:
-                matched_word = w
-                break
+    found_wake, cleaned_text = strip_wake_word(user_text)
 
-        if not matched_word:
+    if need_wake_check:
+        if not found_wake:
             print(f"[Фоновая речь без имени]: {user_text}")
             continue
-
-        user_text = re.sub(
-            rf"\b{re.escape(matched_word)}\b[,.\s!?]*",
-            "",
-            user_text,
-            count=1,
-            flags=re.IGNORECASE,
-        ).strip()
+        user_text = cleaned_text
         if not user_text:
-            awaiting_reply = speak("Да, слушаю?")
+            awaiting_reply = speak("Да, слушаю?", listen_after=True)
+            continue
+    elif found_wake:
+        user_text = cleaned_text
+        if not user_text:
+            awaiting_reply = speak("Да, слушаю?", listen_after=True)
             continue
 
     awaiting_reply = False
     print(f"Вы: {user_text}")
+
+    # Обновляем системный промпт на лету (подхватывает любые изменения из memory.json без перезапуска)
+    messages[0]["content"] = build_system_prompt()
     messages.append({"role": "user", "content": user_text})
 
     response = ollama.chat(
@@ -515,12 +726,16 @@ while True:
             except Exception as e:
                 result = f"Ошибка выполнения: {e}"
 
-            messages.append({
-                "role": "tool",
-                "content": str(result),
-                "tool_name": fn_name,
-            })
+            messages.append(
+                {
+                    "role": "tool",
+                    "content": str(result),
+                    "tool_name": fn_name,
+                }
+            )
 
+        # Обновляем промпт снова на случай, если только что сработал remember_fact или forget_fact
+        messages[0]["content"] = build_system_prompt()
         response = ollama.chat(
             model=MODEL_NAME,
             messages=messages,
@@ -530,4 +745,4 @@ while True:
         )
         messages.append(response.message)
 
-    awaiting_reply = speak(response.message.content)
+    awaiting_reply = speak(response.message.content, listen_after=True)
