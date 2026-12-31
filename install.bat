@@ -76,7 +76,7 @@ echo       Версия внутри venv: Python !VENV_VER!
 
 python -m pip install --upgrade pip >nul 2>&1
 echo       Проверяю и устанавливаю библиотеки Python...
-pip install ollama faster-whisper sounddevice soundfile numpy torch pyautogui keyboard pygetwindow pyperclip pillow easyocr scipy omegaconf
+pip install ollama faster-whisper sounddevice soundfile numpy torch pyautogui keyboard pygetwindow pyperclip pillow easyocr scipy omegaconf ddgs
 if not "%errorlevel%"=="0" (
     echo [ОШИБКА] Ошибка установки библиотек Python.
     pause
@@ -113,7 +113,7 @@ if not defined OLLAMA_EXE (
 
 echo       Использую Ollama: %OLLAMA_EXE%
 echo       Проверяю и запускаю фоновый сервер Ollama...
-powershell -NoProfile -Command "if (-not (Get-Process -Name 'ollama' -ErrorAction SilentlyContinue)) { Start-Process -FilePath '%OLLAMA_EXE%' -ArgumentList 'serve' -WindowStyle Hidden; Start-Sleep -Seconds 5 }"
+powershell -NoProfile -Command "if (-not (Get-Process -Name 'ollama' -ErrorAction SilentlyContinue)) { Start-Process -FilePath '%OLLAMA_EXE%' -ArgumentList 'serve' -RedirectStandardOutput '%INSTALL_DIR%\ollama.log' -RedirectStandardError '%INSTALL_DIR%\ollama_err.log' -WindowStyle Hidden; Start-Sleep -Seconds 5 }"
 echo.
 
 :: --------------------------------------------------------
@@ -145,7 +145,7 @@ echo @echo off
 echo chcp 65001 ^>nul
 echo cls
 echo cd /d "%INSTALL_DIR%"
-echo powershell -NoProfile -Command "if (-not (Get-Process -Name 'ollama' -ErrorAction SilentlyContinue)) { Start-Process -FilePath '%OLLAMA_EXE%' -ArgumentList 'serve' -WindowStyle Hidden; Start-Sleep -Seconds 4 }"
+echo powershell -NoProfile -Command "if (-not (Get-Process -Name 'ollama' -ErrorAction SilentlyContinue)) { Start-Process -FilePath '%OLLAMA_EXE%' -ArgumentList 'serve' -RedirectStandardOutput '%INSTALL_DIR%\ollama.log' -RedirectStandardError '%INSTALL_DIR%\ollama_err.log' -WindowStyle Hidden; Start-Sleep -Seconds 4 }"
 echo call venv\Scripts\activate.bat
 echo python agent.py
 echo pause
